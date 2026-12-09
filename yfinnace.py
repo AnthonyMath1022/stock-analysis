@@ -220,7 +220,7 @@ def get_stock_data(ticker: str, market: str, start_date, end_date) -> tuple[pd.D
         auto_adjust=True,
         multi_level_index=False,
         progress=False,
-    )
+    ).dropna(subset=["Close"])   # Yahoo sometimes lists today before it has any prices for it
     if df.empty:
         raise ValueError(f"No data found for '{symbol}'. Check the ticker and date range.")
 

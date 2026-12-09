@@ -11,7 +11,7 @@ matplotlib.use("TkAgg")
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
-from matplotlib.ticker import FuncFormatter, MaxNLocator
+from matplotlib.ticker import FuncFormatter, MaxNLocator, PercentFormatter
 
 from evaluation import (BOLLINGER, MACD_SPANS, RSI_PERIOD, Holding, evaluate_stock, parse_rate,
                         technicals)
@@ -32,6 +32,7 @@ MOVING_AVERAGES = (20, 50, 200)
 MA_COLORS = {20: "#f5a623", 50: "#4a90e2", 200: "#9b59b6"}
 UP, DOWN, LINE = "#26a69a", "#ef5350", "#1f77b4"
 BAND, RSI_LINE, MACD_LINE, SIGNAL_LINE = "#898781", "#6250d6", "#2a78d6", "#eb6834"
+GARCH_LINE, SVR_LINE = MACD_LINE, SIGNAL_LINE
 
 
 def fit_range(series, visible, pad=0.05):
@@ -68,6 +69,9 @@ class StockApp(tk.Tk):
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.data = None       # last fetched DataFrame, just the chosen period
         self.technicals = None  # chart indicators for each day of self.data
+        self.volatility = None  # VolatilityForecast for the stock, None if the models couldn't fit
+        self.vol_forecasts = None  # its GARCH, GARCH_SVR forecasts for each day of self.data
+        self.price_forecast = None  # PriceForecast for the days after self.data, if ARMA could fit
         self.benchmark = None  # the market index's daily closes over the period, if Yahoo has them
         self.benchmark_name = ""
         self.currency = None
@@ -83,6 +87,7 @@ class StockApp(tk.Tk):
         self.price_series = []   # arrays the price axis must fit when zooming
         self.drag = None         # (press x in pixels, xlim at press) while panning
         self.background = None   # canvas snapshot the crosshair is blitted onto
+        self.span = 0            # days on the x axis: self.data, then any forecast drawn after it
 
         self.market = tk.StringVar(value=next(iter(MARKETS)))
         self.company = tk.StringVar()
@@ -95,6 +100,8 @@ class StockApp(tk.Tk):
         self.show_bollinger = tk.BooleanVar(value=False)
         self.show_rsi = tk.BooleanVar(value=False)
         self.show_macd = tk.BooleanVar(value=False)
+        self.show_volatility = tk.BooleanVar(value=False)
+        self.show_forecast = tk.BooleanVar(value=False)
         self.risk_free = tk.StringVar(value="4")   # percent a year, for Sharpe and Sortino
         self.status = tk.StringVar(value="Pick a company and press Plot.")
 
@@ -160,8 +167,9 @@ class StockApp(tk.Tk):
         toggles.pack(fill=tk.X)
         overlays = [(f"MA {n}", var) for n, var in self.show_ma.items()]
         overlays.append(("Bollinger bands", self.show_bollinger))
+        overlays.append(("Forecast", self.show_forecast))
         panels = [("Volume", self.show_volume), (f"RSI {RSI_PERIOD}", self.show_rsi),
-                  ("MACD", self.show_macd)]
+                  ("MACD", self.show_macd), ("Volatility", self.show_volatility)]
         for column, (heading, items) in enumerate((("On the price", overlays),
                                                    ("Panels below", panels))):
             ttk.Label(toggles, text=heading, foreground="gray").grid(row=0, column=column,
@@ -268,15 +276,22 @@ class StockApp(tk.Tk):
         market, ticker, start, end, symbol = inputs
 
         def download():
-            history, currency = get_stock_data(ticker, market,
-                                               start - timedelta(days=WARMUP_DAYS), end)
-            return history, currency, get_benchmark(market, start, end)
+            import forecast   # deferred: loading arch and scikit-learn takes over a second
+
+            # Enough history to warm up the indicators and to fit the volatility models.
+            first = min(start - timedelta(days=WARMUP_DAYS),
+                        end - timedelta(days=forecast.LOOKBACK_DAYS))
+            history, currency = get_stock_data(ticker, market, first, end)
+            close = history.set_index("Date")["Close"]
+            volatility = forecast.forecast_volatility(close)
+            return (history, currency, get_benchmark(market, start, end), volatility,
+                    forecast.forecast_price(close, volatility))
 
         self._run_in_background(f"Downloading {symbol}…", download, (),
                                 lambda result: self._show_data(result, symbol, start, market))
 
     def _show_data(self, result, symbol, start, market):
-        history, currency, benchmark = result
+        history, currency, benchmark, volatility, price_forecast = result
         # The warm-up days only feed the indicators; everything else covers the chosen period.
         data = history[history["Date"].dt.date >= start].reset_index(drop=True)
         if data.empty:
@@ -286,11 +301,20 @@ class StockApp(tk.Tk):
             return
         self.data, self.currency, self.benchmark = data, currency, benchmark
         self.technicals = technicals(history["Close"], len(data), MOVING_AVERAGES)
+        self.volatility = volatility
+        self.vol_forecasts = (None if volatility is None
+                              else volatility.history.reindex(data["Date"]))
+        self.price_forecast = price_forecast
         self.benchmark_name = MARKETS[market].benchmark_name
         self.symbol = f"{self.company.get()} · {symbol}"
         status = f"Loaded {len(data)} trading days for {symbol}."
         if benchmark is None and self.benchmark_name:
             status += f" No {self.benchmark_name} data, so no beta or alpha."
+        if volatility is None:
+            status += " Too little history to forecast volatility, or GARCH didn't converge."
+        else:
+            status += (f" Volatility forecast from {volatility.best.replace('_', '-')}, "
+                       "the better model out of sample.")
         self.status.set(status)
         self.redraw()
 
@@ -406,10 +430,15 @@ class StockApp(tk.Tk):
             return
         df, currency, tech = self.data, self.currency, self.technicals
         x = np.arange(len(df))
+        future = None   # the forecast's days, if drawn after the last close
+        if self.show_forecast.get() and self.price_forecast is not None:
+            future = self.price_forecast.path
+        self.span = len(df) + (0 if future is None else len(future))
 
         # The price on top, then one shorter panel for each indicator switched on.
         panels = [name for name, var in (("Volume", self.show_volume), ("RSI", self.show_rsi),
-                                         ("MACD", self.show_macd)) if var.get()]
+                                         ("MACD", self.show_macd),
+                                         ("Volatility", self.show_volatility)) if var.get()]
         self.figure.clear()
         grid = self.figure.add_gridspec(1 + len(panels), 1, hspace=0.06,
                                         height_ratios=[3] + [1] * len(panels))
@@ -444,6 +473,21 @@ class StockApp(tk.Tk):
                 ax.plot(x, band, color=BAND, linewidth=0.8)
             self.price_series += [tech.bollinger_upper, tech.bollinger_lower]
 
+        if future is not None:
+            from forecast import RANGE   # already loaded by the download
+
+            # Start from the last close so the forecast joins the price line.
+            fx = np.arange(len(df) - 1, self.span)
+            last = df["Close"].iloc[-1]
+            low, high = np.r_[last, future["low"]], np.r_[last, future["high"]]
+            hit = self.price_forecast.scores["Hit rate"]
+            ax.plot(fx, np.r_[last, future["expected"]], color=LINE, linewidth=1.4, linestyle="--",
+                    label=f"ARMA · hit rate {hit['ARMA']:.0%} vs {hit['Mean']:.0%} naive")
+            ax.fill_between(fx, low, high, color=LINE, alpha=0.12, linewidth=0,
+                            label=f"{RANGE:.0%} range")
+            before = np.full(len(df) - 1, np.nan)
+            self.price_series += [np.r_[before, low], np.r_[before, high]]
+
         ax.set_title(self.symbol, loc="left", fontsize=12, fontweight="bold")
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: format_price(v, currency)))
         ax.grid(alpha=0.3)
@@ -454,11 +498,11 @@ class StockApp(tk.Tk):
                       framealpha=0.8, edgecolor="none")
 
         # Plot against trading-day index so weekends and holidays don't leave gaps.
-        dates = df["Date"]
+        dates = [*df["Date"], *([] if future is None else future.index)]
 
         def date_label(value, _pos):
             i = int(round(value))
-            return dates.iloc[i].strftime("%d %b %Y") if 0 <= i < len(dates) else ""
+            return dates[i].strftime("%d %b %Y") if 0 <= i < len(dates) else ""
 
         for axis in self.axes[:-1]:
             axis.tick_params(labelbottom=False)
@@ -494,6 +538,32 @@ class StockApp(tk.Tk):
                            borderaxespad=0.2, borderpad=0.2, handlelength=1.5)
             lines = [tech.macd, tech.macd_signal, histogram]
             self.fits.append((macd_ax, lambda v: fit_range(lines, v, pad=0.15)))
+        if "Volatility" in lower:
+            vol_ax = lower["Volatility"]
+            # Each day's actual move against the size the models forecast for it the day before.
+            moves = df["Close"].pct_change(fill_method=None).abs().to_numpy()
+            vol_ax.bar(x, moves, width=0.8, color=BAND, alpha=0.35, linewidth=0,
+                       label="Daily move")
+            vol_series = [moves]
+            if self.vol_forecasts is not None:
+                qlike = self.volatility.scores["QLIKE"]
+                for model, color in (("GARCH", GARCH_LINE), ("GARCH_SVR", SVR_LINE)):
+                    forecasts = self.vol_forecasts[model].to_numpy()
+                    vol_ax.plot(x, forecasts, color=color, linewidth=1.1,
+                                label=f"{model.replace('_', '-')} · QLIKE {qlike[model]:.2f}")
+                    vol_series.append(forecasts)
+                # The SVR was fitted on the days before this line; neither model on those after.
+                test = int(df["Date"].searchsorted(self.volatility.test_start))
+                if 0 < test < len(df):
+                    vol_ax.axvline(test - 0.5, color="gray", linewidth=0.8, linestyle=":")
+                    vol_ax.text(test, 0.04, "out of sample →", fontsize=7, color="gray",
+                                va="bottom", transform=vol_ax.get_xaxis_transform(),
+                                bbox=dict(facecolor="white", alpha=0.8, edgecolor="none", pad=1))
+            vol_ax.yaxis.set_major_formatter(PercentFormatter(1, decimals=1))
+            vol_ax.yaxis.set_major_locator(MaxNLocator(3))
+            vol_ax.legend(loc="upper right", ncol=3, fontsize=8, framealpha=0.8, edgecolor="none",
+                          borderaxespad=0.2, borderpad=0.2, handlelength=1.5)
+            self.fits.append((vol_ax, lambda v: (0, fit_range(vol_series, v, pad=0.1)[1])))
         for name, panel in lower.items():
             panel.grid(alpha=0.3)
             if name != "MACD":   # the MACD legend already names its panel
@@ -513,7 +583,7 @@ class StockApp(tk.Tk):
 
         self.ax, self.background, self.drag = ax, None, None
         self.figure.subplots_adjust(left=0.1, right=0.98, top=0.93, bottom=0.08)
-        self._set_xlim(-1, len(df))
+        self._set_xlim(-1, self.span)
         self.toolbar.update()        # make the toolbar's Home button return to this view
         self.toolbar.push_current()
         self._update_stats()
@@ -521,10 +591,11 @@ class StockApp(tk.Tk):
     # ---------- mouse interaction ----------
 
     def _set_xlim(self, lo, hi):
-        """Show trading days lo..hi, kept inside the data, and refit the y axes to them."""
-        n = len(self.data)
+        """Show trading days lo..hi, kept inside the data and any forecast after it, and refit the
+        y axes to them. The last close stays in view so every panel has days to fit."""
+        n = self.span
         width = min(max(hi - lo, 10), n + 1)   # at least 10 bars, at most everything
-        lo = max(-1, min(lo, n - width))
+        lo = max(-1, min(lo, n - width, len(self.data) - 1))
         hi = lo + width
         self.ax.set_xlim(lo, hi)               # the panels follow through sharex
 
@@ -552,7 +623,7 @@ class StockApp(tk.Tk):
         if not self._in_chart(event) or self.toolbar.mode:
             return
         if event.dblclick:
-            self._set_xlim(-1, len(self.data))
+            self._set_xlim(-1, self.span)
         elif event.button == 1:
             self.drag = (event.x, self.ax.get_xlim())
             self.canvas.get_tk_widget().config(cursor="fleur")
@@ -584,8 +655,23 @@ class StockApp(tk.Tk):
     def _draw_crosshair(self, event):
         if self.background is None:
             return
+        n = len(self.data)
+        i = int(np.clip(round(event.xdata), 0, self.span - 1))
+        self.info.set_text("\n".join(self._day_lines(i) if i < n else self._forecast_lines(i - n)))
+
+        self.canvas.restore_region(self.background)
+        for line in self.cross_v:
+            line.set_xdata([i, i])
+            line.axes.draw_artist(line)
+        if event.inaxes is self.ax:
+            self.cross_h.set_ydata([event.ydata, event.ydata])
+            self.ax.draw_artist(self.cross_h)
+        self.ax.draw_artist(self.info)
+        self.canvas.blit(self.figure.bbox)
+
+    def _day_lines(self, i):
+        """The crosshair's readout for trading day i of self.data."""
         df, currency = self.data, self.currency
-        i = int(np.clip(round(event.xdata), 0, len(df) - 1))
         row = df.iloc[i]
         prev_close = df["Close"].iloc[i - 1] if i > 0 else row["Open"]
         pct = (row["Close"] - prev_close) / prev_close * 100
@@ -603,17 +689,22 @@ class StockApp(tk.Tk):
         if self.show_macd.get():
             lines.append(f"MACD   {format_small(tech.macd[i])}  "
                          f"signal {format_small(tech.macd_signal[i])}")
-        self.info.set_text("\n".join(lines))
+        if self.show_volatility.get() and self.vol_forecasts is not None:
+            garch, hybrid = self.vol_forecasts.iloc[i]
+            lines.append(f"Vol    GARCH {format_percent(garch, 2)}  "
+                         f"SVR {format_percent(hybrid, 2)}")
+        return lines
 
-        self.canvas.restore_region(self.background)
-        for line in self.cross_v:
-            line.set_xdata([i, i])
-            line.axes.draw_artist(line)
-        if event.inaxes is self.ax:
-            self.cross_h.set_ydata([event.ydata, event.ydata])
-            self.ax.draw_artist(self.cross_h)
-        self.ax.draw_artist(self.info)
-        self.canvas.blit(self.figure.bbox)
+    def _forecast_lines(self, k):
+        """The crosshair's readout for the k-th forecast day after the last close."""
+        day, currency = self.price_forecast.path.iloc[k], self.currency
+        pct = (day["expected"] / self.data["Close"].iloc[-1] - 1) * 100
+        return [
+            day.name.strftime("%a %d %b %Y") + " · forecast",
+            f"Price  {format_price(day['expected'], currency)} ({pct:+.2f}%)",
+            f"Range  {format_price(day['low'], currency)} – "
+            f"{format_price(day['high'], currency)}",
+        ]
 
     def _update_stats(self):
         if self.data is None:
@@ -640,6 +731,8 @@ class StockApp(tk.Tk):
             rate = np.nan   # Sharpe, Sortino and alpha show as "—"
             self.status.set(str(e))
         risk = evaluate_stock(self.data.set_index("Date")["Close"], rate, self.benchmark)
+        vol, price = self.volatility, self.price_forecast
+        ahead = f" · {len(price.path)} days" if price else ""
         rsi = self.technicals.rsi[-1]
         rsi_text = "—" if np.isnan(rsi) else f"{rsi:.0f} · " + (
             "overbought" if rsi >= 70 else "oversold" if rsi <= 30 else "neutral")
@@ -651,12 +744,16 @@ class StockApp(tk.Tk):
              ("Sharpe ratio", format_ratio(risk.sharpe)),
              ("Sortino ratio", format_ratio(risk.sortino)),
              ("Calmar ratio", format_ratio(risk.calmar)),
-             (f"RSI {RSI_PERIOD}", rsi_text)],
+             (f"RSI {RSI_PERIOD}", rsi_text),
+             ("Return forecast" + ahead,
+              format_percent(price.expected_return if price else np.nan, signed=True))],
             [("Volatility p.a.", format_percent(risk.volatility)),
              ("Beta" + vs, format_ratio(risk.beta)),
              ("Max drawdown", format_percent(risk.max_drawdown)),
              ("VaR 95% · 1 day", format_percent(risk.var, 2)),
-             ("CVaR 95% · 1 day", format_percent(risk.cvar, 2))],
+             ("CVaR 95% · 1 day", format_percent(risk.cvar, 2)),
+             ("Vol forecast p.a.", format_percent(vol.annual if vol else np.nan)),
+             ("VaR 95% · next day", format_percent(vol.var if vol else np.nan, 2))],
         ]
         for r, tiles in enumerate(rows):
             for c, (label, value) in enumerate(tiles):

@@ -54,17 +54,19 @@ class SVRGARCH:
         self.delta = delta
         self.is_fitted = False
 
-    def _make_features(self):
+    def _make_features(self, r=None):
         """
         Build features using only information known
         before the return being forecast.
+
+        r: returns to build them from (default: self.returns)
         """
         if self.features is not None:
             if not self.features.index.equals(self.returns.index):
                 raise ValueError("Feature and return indices must match.")
             X = self.features.copy()
         else:
-            r = self.returns
+            r = self.returns if r is None else r
 
             X = pd.DataFrame(index=r.index)
             X["return_lag1"] = r.shift(1)
@@ -221,6 +223,56 @@ class SVRGARCH:
                 "GARCH_SVR": np.sqrt(hybrid_var)
             },
             index=self.returns.index[start:end]
+        )
+
+    def forecast(self):
+        """
+        Forecast the variance of the next, not yet observed,
+        return. Same keys as predict()'s columns.
+        """
+        if not self.is_fitted:
+            raise RuntimeError("Call fit() before forecast().")
+
+        if self.features is not None:
+            raise ValueError(
+                "forecast() only supports the built-in features."
+            )
+
+        params = self.garch_fit_.params
+
+        # One more step of the recursion in fit()
+        garch_var = max(
+            float(params["omega"])
+            + float(params["alpha[1]"]) * self.returns.iloc[-1]**2
+            + float(params["beta[1]"]) * self.garch_variance_[-1],
+            self.delta
+        )
+
+        # Every feature is lagged a day, so the next day's
+        # row only needs returns up to today
+        r = pd.concat(
+            [self.returns, pd.Series([np.nan])],
+            ignore_index=True
+        )
+        X = self._make_features(r).iloc[[-1]].copy()
+        X["log_garch_variance"] = np.log(garch_var)
+
+        correction = self.svr_.predict(X[self.X_.columns])[0]
+
+        hybrid_var = max(
+            self.calibration_
+            * garch_var
+            * np.exp(np.clip(correction, -30, 30)),
+            self.delta
+        )
+
+        return pd.Series(
+            {
+                "GARCH_variance": garch_var,
+                "GARCH_SVR_variance": hybrid_var,
+                "GARCH": np.sqrt(garch_var),
+                "GARCH_SVR": np.sqrt(hybrid_var)
+            }
         )
 
     @staticmethod
